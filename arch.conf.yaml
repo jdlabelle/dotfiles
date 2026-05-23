@@ -13,3 +13,5 @@
       glob: true
       path: arch_hypr/config/**
       exclude: [ arch_hypr/config/hypr/handle_monitors.sh ]
+    ~/.config/hypr/.luarc.json:
+      path: arch_hypr/config/hypr/.luarc.json
