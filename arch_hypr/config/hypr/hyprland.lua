@@ -170,7 +170,7 @@ hl.config({
 			enabled      = true,
 			range        = 4,
 			render_power = 3,
-			color        = colors.baseAlpha,
+			color        = colors.base,
 			--color        = 0xee1a1a1a,
 		},
 
@@ -307,8 +307,7 @@ hl.device({
 ---------------------
 
 local mainMod = "SUPER" -- Sets "Windows" key as main modifier
-local shiftMod = "SUPER_SHIFT"
---local shiftMod = "SUPER + SHIFT"
+local shiftMod = "SUPER + SHIFT"
 
 -- Example binds, see https://wiki.hypr.land/Configuring/Basics/Binds/ for more
 hl.bind(mainMod .. " + RETURN", hl.dsp.exec_cmd(terminal .. " +new-window"))
