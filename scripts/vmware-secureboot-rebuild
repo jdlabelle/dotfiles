@@ -1,0 +1,189 @@
+#!/usr/bin/env bash
+
+# Rebuild and sign VMware Workstation kernel modules after a kernel update
+# Tested and validated with Debian 13 and VMware Workstation Pro
+
+# Usage: sudo vmware-secureboot-rebuild
+
+# Setup:
+# This script assumes you have generated a Machine Owner Key (MOK) and
+# corresponding x.509 certificate, that you initially signed them,
+# imported them, re-enabled secure-boot and enrolled your new MOK.
+
+# Install binary at /usr/local/sbin/
+# sudo chown root:root /usr/local/sbin/vmware-secureboot-rebuild 
+# sudo chmod 700 /usr/local/sbin/vmware-secureboot-rebuild
+
+set -Eeuo pipefail
+umask 022
+
+readonly KERNEL="$(uname -r)"
+readonly KEY_DIR="/root/secureboot"
+readonly PRIVATE_KEY="${KEY_DIR}/MOK.priv"
+readonly CERTIFICATE="${KEY_DIR}/MOK.der"
+readonly MODULE_DIR="/lib/modules/${KERNEL}"
+readonly SIGN_FILE="${MODULE_DIR}/build/scripts/sign-file"
+readonly MODULES=(vmmon vmnet)
+
+# Logging
+info() {
+    printf '[INFO] %s\n' "$*"
+}
+
+warn () {
+    printf '[WARN] %s\n' "$*" >&2
+}
+
+die() {
+    printf '[ERROR] %s\n' "$*" >&2
+    exit 1
+}
+
+# Cleanup and Error handling
+trap 'unset KBUILD_SIGN_PIN' EXIT
+trap 'die "Unexpected failure on line ${LINENO}."' ERR
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# Ensure script is running as root
+[[ $EUID -eq 0 ]] || die "Run this using sudo."
+
+# Verify required commands
+for cmd in mokutil vmware-modconfig modinfo modprobe \
+    depmod openssl pgrep realpath; do
+    command -v "$cmd" >/dev/null 2>&1 \
+        || die "Required command not found: $cmd"
+done
+
+# Verify secure boot
+info "Running kernel: ${KERNEL}"
+SB_STATE="$(mokutil --sb-state)"
+if ! grep -q '^SecureBoot enabled' <<< "$SB_STATE"; then
+    die "Secure Boot is not enabled"
+fi
+
+info "Secure Boot is enabled."
+
+# Ensure no VMs are running
+if pgrep -x vmware-vmx >/dev/null; then
+    die "Running VMware VMs detected. Shut them down first."
+fi
+
+# Verify kernel headers and signing utility
+[[ -x "$SIGN_FILE" ]] || die \
+    "Signing utility missing. Run: apt install linux-headers-${KERNEL}"
+
+info "Kernel signing utility located."
+
+# Verify signing key and certificate
+[[ -r "$PRIVATE_KEY" ]] || die "Private key not found: ${PRIVATE_KEY}"
+[[ -r "$CERTIFICATE" ]] || die "Certificate not found: ${CERTIFICATE}"
+openssl x509 -inform DER -in "$CERTIFICATE" -checkend 0 -noout \
+    || die "Certificate has expired or is invalid."
+
+ENROLLED="$(mokutil --test-key "$CERTIFICATE" 2>&1 || true)"
+if ! grep -q "^${CERTIFICATE} is already enrolled" <<< "$ENROLLED"; then
+    die "MOK certificate is not enrolled."
+fi
+
+info "MOK Certificate is enrolled."
+
+# Rebuild Kernal Modules
+info "Rebuilding VMware kernel modules..."
+
+if ! vmware-modconfig --console --install-all; then
+    warn "VMware rebuild returned a non-zero exit status."
+    warn "This may be caused by unsigned modules."
+    warn "Review the build output before continuing."
+
+    read -r -p "Continue with signing? [y/N]: " reply
+    [[ "$reply" =~ ^[Yy]$ ]] || die "Aborted."
+fi
+
+depmod -a "$KERNEL"
+
+# Locate and valide module 
+declare -A MODULE_PATHS
+RESOLVED_MODULE_DIR="$(realpath "$MODULE_DIR")"
+
+for module in "${MODULES[@]}"; do
+    path="$(modinfo -k "$KERNEL" -n "$module")" \
+        || die "Module not found: $module"
+
+    path="$(realpath -e "$path")"
+
+    [[ -f "$path" ]] || die "Module file does not exist: $path"
+    [[ "$path" == "$RESOLVED_MODULE_DIR/"* ]] || die "Unexpected module location: $path"
+    [[ "$path" == *.ko ]] || die "Unsupported module format: $path"
+
+    vermagic="$(modinfo -F vermagic "$path")"
+    [[ "${vermagic%% *}" == "$KERNEL" ]] || die "Kernel version mismatch for $module"
+
+    MODULE_PATHS["$module"]="$path"
+
+    info "Located ${module}: ${path}"
+done
+
+# Prompt for signing key passphrase
+read -rs -p "MOK signing key passphrase: " KBUILD_SIGN_PIN
+printf '\n'
+export KBUILD_SIGN_PIN
+
+
+echo "Signing modules..."
+for mod in "${MODULES[@]}"; do
+    info "Signing module ${mod}..."
+
+    $SIGN_FILE sha256 \
+        "$PRIVATE_KEY" \
+        "$CERTIFICATE" \
+        "${MODULE_PATHS[$mod]}" || die "Failed to sign ${mod}."
+    chown root:root "${MODULE_PATHS[$mod]}"
+    chmod 644 "${MODULE_PATHS[$mod]}"
+done
+
+# Remove passphrase from environment
+unset KBUILD_SIGN_PIN
+
+info "Refreshing module dependencies..."
+depmod -a "$KERNEL"
+
+info "Verifying signatures..."
+for mod in "${MODULES[@]}"; do
+    signer="$(modinfo -F signer "${MODULE_PATHS[$mod]}")"
+    sig_hash="$(modinfo -F sig_hashalgo "${MODULE_PATHS[$mod]}")"
+    info "${mod} signer: ${signer}"
+    info "${mod} signature hash: ${sig_hash}"
+done
+
+# Unload existing modules so newly signed copies are tested
+for mod in vmnet vmmon; do
+    if [[ -d "/sys/module/${mod}" ]]; then
+        info "Unloading ${mod}..."
+
+        modprobe -r "$mod" || die "Cannot unload ${mod}. Stop VMware services and retry."
+    fi
+done
+
+# Load newly signed modules
+for mod in "${MODULES[@]}"; do
+    info "Loading ${mod}..."
+
+    modprobe "$mod" || die "Failed to load ${mod}. Check kernel logs."
+done
+
+# Validate loaded modules
+for mod in "${MODULES[@]}"; do
+    [[ -d "/sys/module/${mod}" ]] || die "Module is not loaded: ${mod}"
+    info "${mod} successfully loaded."
+done
+
+# Restart VMware service
+info "Restarting VMware systemd service"
+systemctl restart vmware.service
+    
+printf '\n'
+info "VMware kernel module maintenance complete"
+info "Kernel: ${KERNEL}"
+info "Secure Boot: Enabled"
+info "VMware modules: Signed and Loaded"
